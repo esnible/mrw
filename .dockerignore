@@ -1,0 +1,5 @@
+# Build-context allow-list: exclude everything, then re-include only what the
+# Dockerfile COPYs. This keeps .git, secrets, and editor files out of the build.
+*
+!build/
+!rootfs/

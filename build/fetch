@@ -1,0 +1,21 @@
+#!/bin/bash
+# Build-time helper: download a file and verify its checksum.
+#
+# Usage: fetch URL CHECKSUM OUTPUT
+#   CHECKSUM is a hex sha256 (64 chars) or sha512 (128 chars).
+set -euo pipefail
+
+url="$1" sum="$2" out="$3"
+
+curl -fsSL --retry 5 --retry-connrefused -o "$out" "$url"
+
+case "${#sum}" in
+  64)  algo=sha256sum ;;
+  128) algo=sha512sum ;;
+  *)   echo "fetch: checksum for $url is not a sha256 or sha512" >&2; exit 1 ;;
+esac
+
+if ! echo "$sum  $out" | "$algo" --check --quiet -; then
+  echo "fetch: checksum mismatch for $url" >&2
+  exit 1
+fi

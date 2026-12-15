@@ -1,0 +1,13 @@
+version: 2
+updates:
+  # Opens a PR when a new moca-remote-worker release appears. It updates the
+  # FROM line's tag and digest together.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly

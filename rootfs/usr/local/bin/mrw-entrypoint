@@ -1,0 +1,23 @@
+#!/bin/sh
+# Image entrypoint: prepare the persistent home, then start the worker.
+# Commands the worker runs inherit this environment.
+
+# Some runtimes don't apply the image's ENV (they start the container with
+# their own fixed PATH). Restore it from /etc/mrw/env, so the worker and the
+# commands it runs get the same environment as anywhere else.
+# shellcheck source=/dev/null  # generated at build time
+case ":${PATH:-}:" in
+  *:/opt/node/bin:*) ;;
+  *) . /etc/mrw/env ;;
+esac
+
+if ! /usr/local/bin/mrw-init-home; then
+  echo "mrw-entrypoint: could not set up HOME=$HOME (is /workspace mounted and writable?); tools that write to HOME will fail" >&2
+fi
+
+# Use /tmp when it's writable (e.g. a tmpfs), otherwise a directory in HOME.
+if [ -z "${TMPDIR:-}" ] && [ ! -w /tmp ]; then
+  export TMPDIR="$HOME/.tmp"
+fi
+
+exec /usr/local/bin/remote-worker "$@"

@@ -1,0 +1,50 @@
+#!/bin/sh
+# Build-time helper, run in the Dockerfile's final stage. Gives every command
+# in the image's toolchain directories a symlink in /usr/local/bin, for
+# runtimes that don't apply the image's ENV and run commands with a fixed
+# PATH (and possibly no HOME, and without running the image's ENTRYPOINT).
+#
+# - The directories come from $PATH, in order. Only /opt/* and /usr/local/go/*
+#   (the image's toolchains) are used; the per-user directories in HOME are
+#   empty at build time. When two directories have a command with the same
+#   name, the one earlier on PATH wins, as it does through PATH.
+# - Rust: the links point at the default toolchain's own binaries, not at the
+#   rustup proxies in /opt/rust/cargo/bin. A proxy finds its toolchain through
+#   RUSTUP_HOME or a set-up ~/.rustup, and neither exists without the image's
+#   environment and entrypoint. The toolchain binaries need nothing. Proxies
+#   for components that aren't installed (rust-analyzer, ...) get no link.
+#   rustup itself is linked as usual.
+# - Fails if a link would replace a different file already in /usr/local/bin.
+set -eu
+
+bindir=/usr/local/bin
+toolchain=$(sed -n 's/^default_toolchain = "\(.*\)"$/\1/p' /opt/rust/rustup/settings.toml)
+rust_bin=/opt/rust/rustup/toolchains/$toolchain/bin
+[ -x "$rust_bin/rustc" ] || { echo "link-commands: no rustc in $rust_bin" >&2; exit 1; }
+
+linked=" "
+count=0
+IFS=:
+for d in $PATH; do
+  case "$d" in /opt/*|/usr/local/go/*) ;; *) continue ;; esac
+  for f in "$d"/*; do
+    n=${f##*/}
+    case "$n" in *.bat|*.cmd) continue ;; esac
+    if [ ! -f "$f" ] || [ ! -x "$f" ]; then continue; fi
+    case "$linked" in *" $n "*) continue ;; esac
+    target=$f
+    if [ "$d" = /opt/rust/cargo/bin ] && [ "$n" != rustup ]; then
+      target=$rust_bin/$n
+      [ -x "$target" ] || continue
+    fi
+    if [ -e "$bindir/$n" ] || [ -L "$bindir/$n" ]; then
+      [ "$(readlink -f "$bindir/$n")" = "$(readlink -f "$target")" ] && continue
+      echo "link-commands: $bindir/$n already exists; not replacing it with a link to $target" >&2
+      exit 1
+    fi
+    ln -s "$target" "$bindir/$n"
+    linked="$linked$n "
+    count=$((count + 1))
+  done
+done
+echo "link-commands: linked $count commands in $bindir"

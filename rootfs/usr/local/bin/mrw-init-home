@@ -1,0 +1,84 @@
+#!/bin/sh
+# Prepare the persistent home ($HOME, /workspace/.home by default) for the
+# image's tools. It's safe to run repeatedly: the entrypoint runs it at every
+# container start, and shells run it when the home hasn't been set up yet.
+#
+# The toolchains baked into the image stay in /opt, which may be on a
+# read-only root filesystem. rustup, nvm and Playwright each need a single
+# writable directory that holds both the baked content and anything users add
+# later. For those, the writable directory gets symlinks to the baked content.
+# Links left dangling by an older image are removed.
+set -eu
+
+# Without the image's environment (e.g. run by a runtime with its own fixed
+# PATH), use the image's values.
+# shellcheck source=/dev/null  # generated at build time
+case ":${PATH:-}:" in
+  *:/opt/node/bin:*) ;;
+  *) . /etc/mrw/env ;;
+esac
+: "${HOME:?HOME is not set}"
+
+mkdir -p "$HOME" "$HOME/.cache" "$HOME/.local/bin" "$HOME/.tmp"
+
+# Node searches ~/.node_modules by default, so packages installed with
+# `npm -g` (prefix ~/.npm-global) can be require()d from any directory.
+if [ ! -e "$HOME/.node_modules" ] || [ -L "$HOME/.node_modules" ]; then
+  ln -sfn "$HOME/.npm-global/lib/node_modules" "$HOME/.node_modules"
+fi
+
+# Standard RHEL dotfiles (they source /etc/bashrc, which loads /etc/profile.d).
+for f in /etc/skel/.bashrc /etc/skel/.bash_profile /etc/skel/.bash_logout; do
+  [ -e "$HOME/${f##*/}" ] || cp "$f" "$HOME/"
+done
+
+# relink SRC DST: in DST, link every entry of SRC and drop dangling links.
+relink() {
+  mkdir -p "$2"
+  for target in "$1"/*; do
+    [ -e "$target" ] || continue
+    ln -sfn "$target" "$2/${target##*/}"
+  done
+  find "$2" -maxdepth 1 -xtype l -delete
+}
+
+# rustup: the image's toolchain plus any that projects install
+# (e.g. from rust-toolchain.toml).
+if [ -n "${RUSTUP_HOME:-}" ] && [ -d /opt/rust/rustup/toolchains ]; then
+  relink /opt/rust/rustup/toolchains "$RUSTUP_HOME/toolchains"
+  mkdir -p "$RUSTUP_HOME/update-hashes"
+  for f in /opt/rust/rustup/update-hashes/*; do
+    [ -e "$f" ] && [ ! -e "$RUSTUP_HOME/update-hashes/${f##*/}" ] && cp "$f" "$RUSTUP_HOME/update-hashes/"
+  done
+  baked_default=$(sed -n 's/^default_toolchain = "\(.*\)"$/\1/p' /opt/rust/rustup/settings.toml)
+  if [ ! -e "$RUSTUP_HOME/settings.toml" ]; then
+    cp /opt/rust/rustup/settings.toml "$RUSTUP_HOME/settings.toml"
+  else
+    # Keep the user's default, unless it points at a toolchain that's gone
+    # (e.g. the image's previous Rust version after an upgrade).
+    current=$(sed -n 's/^default_toolchain = "\(.*\)"$/\1/p' "$RUSTUP_HOME/settings.toml")
+    set -- "$RUSTUP_HOME/toolchains/$current"*
+    if [ -z "$current" ] || [ ! -e "$1" ]; then
+      sed -i '/^default_toolchain = /d' "$RUSTUP_HOME/settings.toml"
+      sed -i "1i default_toolchain = \"$baked_default\"" "$RUSTUP_HOME/settings.toml"
+    fi
+  fi
+fi
+
+# nvm: versions go in the writable NVM_DIR; the scripts stay in /opt/nvm.
+if [ -n "${NVM_DIR:-}" ] && [ -d /opt/nvm ]; then
+  mkdir -p "$NVM_DIR"
+  for f in nvm.sh nvm-exec bash_completion; do
+    ln -sfn "/opt/nvm/$f" "$NVM_DIR/$f"
+  done
+fi
+
+# Playwright: the image's browsers plus any that other Playwright versions download.
+if [ -n "${PLAYWRIGHT_BROWSERS_PATH:-}" ] && [ -d /opt/ms-playwright ]; then
+  relink /opt/ms-playwright "$PLAYWRIGHT_BROWSERS_PATH"
+fi
+
+# Temp files left by earlier containers (only used when /tmp isn't writable).
+find "$HOME/.tmp" -mindepth 1 -maxdepth 1 -mtime +1 -exec rm -rf {} + 2>/dev/null || true
+
+touch "$HOME/.mrw-home"
