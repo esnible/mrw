@@ -70,8 +70,9 @@ CHECKS=(
   "cargo|cargo --version|cargo ${RUST_VERSION} "
   "rustup|rustup --version|rustup ${RUSTUP_VERSION} "
   "go|go version|go${GO_VERSION} "
-  "ruby|ruby --version|ruby ${RUBY_VERSION}"
-  "gem|gem --version|${RUBYGEMS_VERSION}"
+  # RUBY_VERSION is a module stream (e.g. 3.3); RubyGems comes with it.
+  "ruby|ruby --version|ruby ${RUBY_VERSION}."
+  "gem|gem env|RUBY VERSION: ${RUBY_VERSION}."
   "bundle|bundle --version|Bundler version"
   "java|java -version|\"${JAVA_VERSION}\""
   "javac|javac -version|javac ${JAVA_VERSION}"
@@ -124,12 +125,19 @@ printf "class T{public static void main(String[] a){}}\n" > T.java && javac T.ja
 python -c "import ssl, sqlite3, ctypes, zlib, lzma, bz2, readline, venv"
 python -m venv v && v/bin/python -c "import sys; assert sys.prefix != sys.base_prefix"
 
-ruby -e "require %q(yaml); require %q(openssl); require %q(zlib); require %q(fiddle); require %q(psych)"
+# Red Hat packages many of the gems that come with Ruby separately.
+ruby -e "%w(yaml openssl zlib fiddle psych json bigdecimal io/console irb rdoc rake minitest test/unit/assertions rexml/document net/smtp).each { |l| require l }"
+# A native extension, as `gem install` builds one (needs ruby-devel and
+# redhat-rpm-config).
+mkdir rbext
+printf "%s\n" "#include <ruby.h>" "void Init_t(void) {}" > rbext/t.c
+printf "%s\n" "require \"mkmf\"" "create_makefile(\"t\")" > rbext/extconf.rb
+(cd rbext && ruby extconf.rb >/dev/null && make -s >/dev/null) && ruby -I rbext -e "require %q(t)"
 
 node -e "require(\"node:crypto\").createHash(\"sha256\")"
 skip bun || bun -e "1"
 ' || fail "a toolchain failed to compile or run (see output above)"
-pass "gcc, g++, go, cargo, javac/java, python stdlib + venv, ruby stdlib, node, bun all work (minus any skips)"
+pass "gcc, g++, go, cargo, javac/java, python stdlib + venv, ruby stdlib + native extension, node, bun all work (minus any skips)"
 
 # --- 4. Chromium ----------------------------------------------------------------
 if skipped chromium; then
@@ -171,7 +179,6 @@ for d in /opt/node /opt/node/bin /opt/node/lib/node_modules \
          /opt/python /opt/python/current/lib/python3.*/site-packages \
          /opt/uv /opt/uv/bin /opt/poetry /opt/poetry/lib/python3.*/site-packages \
          /opt/rust /opt/rust/cargo/bin /opt/rust/rustup \
-         /opt/ruby /opt/ruby/bin /opt/ruby/lib/ruby/gems/*/ \
          /opt/bun /opt/bun/bin /opt/nvm /opt/ms-playwright; do
   touch "$d/.write-test" && rm "$d/.write-test" || { echo "not writable: $d"; exit 1; }
 done
@@ -302,7 +309,7 @@ for d in $image_path; do
   done
 done
 unset IFS
-[ "$count" -ge 80 ] || { echo "only $count commands found; expected about 90"; exit 1; }
+[ "$count" -ge 65 ] || { echo "only $count commands found; expected about 70"; exit 1; }
 
 python3 -c "import sys; assert sys.prefix.startswith(\"/opt/python/\"), sys.prefix"
 under "npm global prefix" "$(npm config get prefix)"
