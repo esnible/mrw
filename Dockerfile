@@ -89,7 +89,7 @@ ARG GRADLE_SHA256=bd71102213493060956ec229d946beee57158dbd89d0e62b91bca0fa2c5f35
 
 # --- Base ---------------------------------------------------------------------
 # Pinned by tag and digest. Dependabot opens PRs that update both.
-FROM ghcr.io/rossoctl/moca-remote-worker:0.12.0@sha256:8f3e91f02cb10050ba2dea4038cf9d71fe2caf9c397e5ae900924a150c0a0c05 AS base
+FROM ghcr.io/rossoctl/moca-remote-worker:0.13.0@sha256:1103ee4d86586ad57d0692aa7c508283875e98c3c135e6bfe8e35be7fa28ae4b AS base
 
 # --- Shared download stage ----------------------------------------------------
 FROM base AS fetch
