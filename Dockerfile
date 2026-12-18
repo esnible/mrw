@@ -14,7 +14,8 @@
 #   - Each toolchain is installed in its own stage under /opt (Go goes in
 #     /usr/local/go). Stages are cached separately, and BuildKit builds
 #     them in parallel.
-#   - The final stage installs system packages and copies each toolchain in.
+#   - The final stage installs system packages, including Ruby (Red Hat's
+#     ruby module from the UBI repos), and copies each toolchain in.
 #
 # Runtime layout:
 #   - The image works with a read-only root filesystem and a persistent
@@ -29,7 +30,8 @@
 #     (npmrc, go.env, RubyGems defaults, pip.conf) point at the same
 #     locations as the ENV does.
 #   - Toolchains stay in /opt, owned by 1001:0 and group-writable for
-#     deployments where the root filesystem is writable.
+#     deployments where the root filesystem is writable. Ruby is a system
+#     package in /usr, owned by root; gems install to HOME either way.
 
 # --- Runtime home ---------------------------------------------------------------
 # Persistent home for the runtime user (see "Runtime home and environment"
@@ -73,9 +75,11 @@ ARG GO_VERSION=1.27.5
 ARG GO_SHA256_AMD64=174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
 ARG GO_SHA256_ARM64=6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
 
-ARG RUBY_VERSION=3.3.6
-ARG RUBY_SHA256=8dc48fffaf270f86f1019053f28e51e4da4cce32a36760a0603a9aee67d7fd8d
-ARG RUBYGEMS_VERSION=3.5.22
+# Red Hat's ruby module stream in UBI 9 (installed in the final stage). The
+# patch release, RubyGems, and Bundler are whatever the stream has when the
+# layer is built; UBI's repos keep only the latest build, so they can't be
+# pinned exactly.
+ARG RUBY_VERSION=3.3
 
 # Eclipse Temurin. The release tag is jdk-${JAVA_VERSION}+${JAVA_BUILD}.
 ARG JAVA_VERSION=21.0.13
@@ -273,34 +277,6 @@ RUN case "$TARGETARCH" in \
  && printf '\n# Added for this image: per-user Go data on the persistent volume.\nGOPATH=%s/go\nGOCACHE=%s/.cache/go-build\n' \
       "$MRW_HOME" "$MRW_HOME" >> /usr/local/go/go.env
 
-# --- Ruby, RubyGems, Bundler (compiled from source) --------------------------------
-FROM fetch AS ruby
-ARG RUBY_VERSION
-ARG RUBY_SHA256
-ARG RUBYGEMS_VERSION
-# hadolint ignore=DL3041
-RUN microdnf install -y --nodocs --setopt=install_weak_deps=0 \
-      gcc make openssl-devel zlib-devel libffi-devel libyaml-devel \
- && microdnf clean all
-RUN fetch "https://cache.ruby-lang.org/pub/ruby/${RUBY_VERSION%.*}/ruby-${RUBY_VERSION}.tar.gz" "$RUBY_SHA256" /tmp/ruby.tar.gz \
- && mkdir -p /tmp/ruby \
- && tar -xzf /tmp/ruby.tar.gz -C /tmp/ruby --strip-components=1 --no-same-owner
-WORKDIR /tmp/ruby
-RUN ./configure --prefix=/opt/ruby --disable-install-doc \
- && make -j"$(nproc)" \
- && make install \
- && { [ "$(/opt/ruby/bin/gem --version)" = "$RUBYGEMS_VERSION" ] \
-      || /opt/ruby/bin/gem update --system "$RUBYGEMS_VERSION" --no-document; }
-# Gems install to the home by default, with or without GEM_HOME (see the file
-# for details). The check runs Ruby with an empty environment.
-ARG MRW_HOME
-COPY build/rubygems-defaults.rb /tmp/rubygems-defaults.rb
-RUN d="$(/opt/ruby/bin/ruby -e 'print RbConfig::CONFIG["sitelibdir"]')/rubygems/defaults" \
- && mkdir -p "$d" \
- && sed "s|@MRW_HOME@|${MRW_HOME}|g" /tmp/rubygems-defaults.rb > "$d/operating_system.rb" \
- && env -i /opt/ruby/bin/ruby -e 'want = ARGV[0] + "/.gem"; abort "Gem.dir is #{Gem.dir}, expected #{want}" unless Gem.dir == want; require "bundler"' "$MRW_HOME" \
- && chmod -R g=u /opt/ruby
-
 # --- Java (Temurin JDK) --------------------------------------------------------------
 FROM fetch AS java
 ARG TARGETARCH
@@ -354,6 +330,35 @@ RUN microdnf install -y --nodocs --setopt=install_weak_deps=0 \
       fontconfig dejavu-sans-fonts dejavu-sans-mono-fonts dejavu-serif-fonts \
  && microdnf clean all
 
+# Ruby, RubyGems, Bundler: Red Hat's prebuilt ruby module, in /usr.
+# - Red Hat splits the gems that come with upstream Ruby into their own
+#   packages. The list adds them back (json, bigdecimal, irb, rdoc, rake,
+#   minitest, ...); ruby-bundled-gems has the rest. repl_type_completor
+#   isn't packaged.
+# - Native extensions: ruby-devel has the headers. Red Hat's Ruby builds
+#   extensions with the -specs=/usr/lib/rpm/redhat/... compiler flags its
+#   own packages use, and redhat-rpm-config provides those files.
+# - Gems install to the home by default, with or without GEM_HOME (see
+#   build/rubygems-defaults.rb). The check runs Ruby with an empty
+#   environment; json is an RPM gem with a C extension, so loading it also
+#   checks that Red Hat's gem directories still work.
+ARG RUBY_VERSION
+ARG MRW_HOME
+# hadolint ignore=DL3041
+RUN --mount=type=bind,source=build/rubygems-defaults.rb,target=/tmp/rubygems-defaults.rb \
+    microdnf module enable -y "ruby:${RUBY_VERSION}" \
+ && microdnf install -y --nodocs --setopt=install_weak_deps=0 \
+      ruby ruby-devel rubygems rubygem-bundler ruby-default-gems ruby-bundled-gems \
+      rubygem-bigdecimal rubygem-io-console rubygem-irb rubygem-json rubygem-minitest \
+      rubygem-power_assert rubygem-psych rubygem-racc rubygem-rake rubygem-rbs \
+      rubygem-rdoc rubygem-rexml rubygem-rss rubygem-test-unit rubygem-typeprof \
+      redhat-rpm-config \
+ && microdnf clean all \
+ && d="$(ruby -e 'print RbConfig::CONFIG["sitelibdir"]')/rubygems/defaults" \
+ && mkdir -p "$d" \
+ && sed "s|@MRW_HOME@|${MRW_HOME}|g" /tmp/rubygems-defaults.rb > "$d/ruby.rb" \
+ && env -i /usr/bin/ruby -e 'want = ARGV[0] + "/.gem"; abort "Gem.dir is #{Gem.dir}, expected #{want}" unless Gem.dir == want; require "bundler"; require "json"' "$MRW_HOME"
+
 # Read-only toolchains
 COPY --from=java   /opt/java      /opt/java
 COPY --from=maven  /opt/maven     /opt/maven
@@ -361,7 +366,6 @@ COPY --from=gradle /opt/gradle    /opt/gradle
 COPY --from=go     /usr/local/go  /usr/local/go
 
 # Toolchains the runtime user can install into
-COPY --from=ruby       --chown=1001:0 /opt/ruby          /opt/ruby
 COPY --from=rust       --chown=1001:0 /opt/rust          /opt/rust
 COPY --from=python     --chown=1001:0 /opt/python        /opt/python
 COPY --from=python     --chown=1001:0 /opt/uv            /opt/uv
@@ -373,7 +377,7 @@ COPY --from=playwright --chown=1001:0 /opt/ms-playwright /opt/ms-playwright
 COPY --from=playwright /usr/local/bin/chromium /usr/local/bin/chromium
 # COPY creates each destination directory as 0755. Their contents already
 # have g=u from their stages, so only the top-level directories need it.
-RUN chmod g=u /opt/ruby /opt/rust /opt/python /opt/uv /opt/poetry /opt/node /opt/bun /opt/nvm /opt/ms-playwright \
+RUN chmod g=u /opt/rust /opt/python /opt/uv /opt/poetry /opt/node /opt/bun /opt/nvm /opt/ms-playwright \
  && ln -s /opt/poetry/bin/poetry /usr/local/bin/poetry
 
 # Entrypoint wrapper, home setup, and shell setup (see the files in rootfs/).
@@ -393,8 +397,8 @@ ENV HOME=${MRW_HOME}
 # baked files in /opt) need a variable here. Everything else uses its
 # default under HOME: npm ~/.npm, pip/uv/poetry/yarn ~/.cache, Maven ~/.m2,
 # Gradle ~/.gradle, uv tools ~/.local. Go, npm's global prefix, and gems are
-# set in the tools' own config files (see their stages), so they don't
-# depend on this ENV.
+# set in the tools' own config files (see their stages and the Ruby step),
+# so they don't depend on this ENV.
 ENV LANG=C.UTF-8 \
     JAVA_HOME=/opt/java \
     MAVEN_HOME=/opt/maven \
@@ -409,7 +413,7 @@ ENV LANG=C.UTF-8 \
 
 # Per-user install locations come first, so a user-installed upgrade
 # (e.g. `npm i -g npm@11`) wins over the image's copy.
-ENV PATH=${HOME}/.local/bin:${HOME}/.npm-global/bin:${PNPM_HOME}:${BUN_INSTALL}/bin:${CARGO_HOME}/bin:${HOME}/go/bin:${HOME}/.gem/bin:/opt/python/current/bin:/opt/uv/bin:/opt/node/bin:/opt/bun/bin:/opt/rust/cargo/bin:/usr/local/go/bin:/opt/ruby/bin:/opt/java/bin:/opt/maven/bin:/opt/gradle/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ENV PATH=${HOME}/.local/bin:${HOME}/.npm-global/bin:${PNPM_HOME}:${BUN_INSTALL}/bin:${CARGO_HOME}/bin:${HOME}/go/bin:${HOME}/.gem/bin:/opt/python/current/bin:/opt/uv/bin:/opt/node/bin:/opt/bun/bin:/opt/rust/cargo/bin:/usr/local/go/bin:/opt/java/bin:/opt/maven/bin:/opt/gradle/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 # - /usr/local/bin symlinks: some runtimes don't apply the image's ENV or run
 #   its ENTRYPOINT, and start processes with their own fixed PATH, such as

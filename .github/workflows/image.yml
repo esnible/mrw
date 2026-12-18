@@ -4,9 +4,10 @@ name: image
 # Pushes to main: also push :main and :sha-<short>.
 # Tags v1.2.3: also push :1.2.3, :1.2 and :latest.
 #
-# Each architecture builds on its own native runner, which avoids QEMU (Ruby
-# is compiled from source). The per-arch images are pushed by digest, and the
-# merge job combines them into one multi-arch tag.
+# Each architecture builds on its own native runner, which avoids QEMU (it's
+# slower, and several tools crash under it, so the smoke test couldn't fully
+# run). The per-arch images are pushed by digest, and the merge job combines
+# them into one multi-arch tag.
 on:
   push:
     branches: [main]

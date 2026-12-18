@@ -16,7 +16,7 @@ installing anything.
 | Python     | Python 3.13.18, pip 24.0, uv/uvx 0.11.32, Poetry 2.4.3                       | `/opt/python`, `/opt/uv`, `/opt/poetry` |
 | Rust       | Rust 1.97.0: rustc, cargo, rustup, rustfmt, clippy                           | `/opt/rust`             |
 | Go         | Go 1.27.5                                                                    | `/usr/local/go`         |
-| Ruby       | Ruby 3.3.6, gem 3.5.22, bundle                                               | `/opt/ruby`             |
+| Ruby       | Ruby 3.3 (UBI's `ruby:3.3` module), gem, bundle                              | `/usr` (system package) |
 | Java       | Temurin OpenJDK 21.0.13, Maven 3.9.11, Gradle 8.14.3                          | `/opt/java`, `/opt/maven`, `/opt/gradle` |
 | Native builds | gcc, g++, make, pkg-config, and OpenSSL/zlib/libffi/libyaml headers       | system packages         |
 | Utilities  | jq, rsync, unzip, xz, bzip2, which, ps (the base already has git, gh, rg, curl) | system packages      |
@@ -81,10 +81,11 @@ The environment this image is deployed to ignores the image's `ENV` and
 `/usr/local/bin`) and no `HOME`. So nothing sets up the home either; it starts as
 an empty volume. The image handles that as follows:
 
-- **Every toolchain command has a symlink in `/usr/local/bin`.** That's about 90
-  commands: `node`, `npm`, `python3`, `pip`, `uv`, `cargo`, `rustc`, `go`, `ruby`,
-  `gem`, `java`, `mvn`, `gradle`, `bun`, and the rest of each toolchain's `bin`
-  directory. `build/link-commands` generates them at build time from the toolchain
+- **Every toolchain command has a symlink in `/usr/local/bin`.** That's about 70
+  commands: `node`, `npm`, `python3`, `pip`, `uv`, `cargo`, `rustc`, `go`, `java`,
+  `mvn`, `gradle`, `bun`, and the rest of each toolchain's `bin` directory. (Ruby is
+  a system package, so `ruby`, `gem`, `bundle`, and the rest are in `/usr/bin`,
+  which such a PATH already has.) `build/link-commands` generates them at build time from the toolchain
   directories on the image's PATH, so each name resolves to the same file either
   way. When two toolchains have a command with the same name, the one earlier on
   PATH wins, and the build fails rather than replace something already in
@@ -102,8 +103,8 @@ an empty volume. The image handles that as follows:
   it instead:
   - npm's global prefix: the image Node's `npmrc`
   - `GOPATH` and `GOCACHE`: `$GOROOT/go.env`
-  - the gem install directory: RubyGems' `operating_system.rb`, which replaces
-    `GEM_HOME`
+  - the gem install directory: the image's RubyGems defaults file
+    (`rubygems/defaults/ruby.rb`), which replaces `GEM_HOME`
   - global Node modules: Node's built-in `lib/node` search directory, which replaces
     `NODE_PATH`
   - Playwright's browsers: the image's copy of Playwright defaults to
@@ -141,7 +142,8 @@ an empty volume. The image handles that as follows:
 
 - **Runs as UID 1001, GID 0**, the same as the base image. The toolchains in `/opt`
   are owned by `1001:0` and are group-writable, for deployments where the root
-  filesystem is writable, including under OpenShift's arbitrary UIDs.
+  filesystem is writable, including under OpenShift's arbitrary UIDs. Ruby is a
+  system package in `/usr`, owned by root, and gems always install to `~/.gem`.
 - **Every tool is on PATH**, through the image's `ENV` and through the
   `/usr/local/bin` links. Shells that start with a clean environment
   (`env -i bash -l`, `su -`) restore the environment from `/etc/mrw/env`.
@@ -231,10 +233,22 @@ Notes for specific tools:
 - **Poetry** lives in its own venv at `/opt/poetry`, installed with pip. The build
   never runs uv, because the x86_64 uv binary segfaults under QEMU, which would break
   cross-arch builds. On real amd64 hardware uv works normally.
-- **Ruby** is compiled from source (there are no official Linux binaries). It's the
-  slowest stage, and its layer is cached.
-- **RubyGems** comes with Ruby. If a new Ruby bundles a different version, the build
-  installs `RUBYGEMS_VERSION`.
+- **Ruby** is Red Hat's prebuilt `ruby` module from the UBI 9 repos, not compiled.
+  ruby-lang.org publishes no Linux binaries, and the portable builds that exist
+  (rv-ruby, setup-ruby's) need a newer glibc than UBI 9's 2.34. `RUBY_VERSION` is
+  the module stream (`3.3`; UBI 9 has no `3.4` stream yet). The patch release,
+  RubyGems, and Bundler are whatever the stream has when the layer is built, because
+  UBI's repos keep only the latest build. The layer is cached, so to pick up a new
+  Red Hat build, rebuild without the cache (a base image bump also does it).
+  - Red Hat splits the gems that come with Ruby (json, rake, irb, minitest, ...)
+    into their own packages; the Dockerfile lists them. `repl_type_completor`
+    isn't packaged.
+  - Native gem extensions need `redhat-rpm-config`, because Red Hat's Ruby compiles
+    them with the `-specs=/usr/lib/rpm/redhat/...` flags its own packages use.
+  - Red Hat's `rubygems/defaults/operating_system.rb` stays in place. The image's
+    `build/rubygems-defaults.rb` is installed as `rubygems/defaults/ruby.rb`, which
+    RubyGems loads after it, and only changes where gems and their executables
+    install.
 - **Chromium** follows `PLAYWRIGHT_VERSION`; you never set it on its own.
 
 Dependabot only updates the base image's `FROM` line. Toolchain versions are bumped
@@ -260,8 +274,9 @@ git tag v1.0.0 && git push origin v1.0.0
 
 The arm64 runner is free for public repositories. For a private repository, check
 that your plan includes `ubuntu-24.04-arm`. If it doesn't, change that matrix entry
-to `ubuntu-24.04` and add `docker/setup-qemu-action`. That works, but the Ruby
-compile under emulation is slow.
+to `ubuntu-24.04` and add `docker/setup-qemu-action`. The build works under
+emulation, but several tools crash under QEMU, so that job's smoke test needs
+`SMOKE_SKIP` (see below).
 
 When the workflow first pushes, GHCR creates the package as **private**. To make it
 public, go to the package's settings page on GitHub and change its visibility.
@@ -281,8 +296,9 @@ make publish VERSION=1.0.0
 `make publish` builds both architectures locally and refuses to push a `dev` or
 `-dirty` version. On an arm64 Mac:
 
-- **Time:** the amd64 half builds under QEMU emulation and takes about 20 minutes,
-  mostly the Ruby compile.
+- **Time:** the amd64 half builds under QEMU emulation, so it's slower than the
+  arm64 half. (It used to take about 20 minutes, mostly compiling Ruby, which the
+  image now installs as a package.)
 - **Disk:** a from-scratch two-arch build needs about 20 GB free in the podman
   machine (`podman machine ssh <name> -- df -h /var`), because both architectures'
   build stages and final images are on disk at once.
